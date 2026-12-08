@@ -16,6 +16,19 @@ class Knoodle < Formula
     satisfy { false }
   end
 
+  # Build with the makefiles' own flags (-O3 -march=native -mtune=native). Under
+  # Homebrew's default "superenv", a bare `clang++` is Homebrew's compiler shim,
+  # which strips -O3, -march=native and -mtune=native and adds -Os, so every macOS
+  # build from January 2026 through 1.2.1 was -Os. `env :std` turns superenv off,
+  # so the compile line the makefiles write is the one that runs. It must sit
+  # here at class level: inside `def install` it did nothing. Homebrew keeps
+  # `env :std` for third-party taps (Homebrew/brew e2d1139, 2026-11-20). If it is
+  # ever withdrawn, the superenv fallback is `ENV.O3` plus
+  # `ENV.runtime_cpu_detection` in `install`, which keeps -O3 -march=native but
+  # still drops -mtune=native. Linux was never affected: it calls Homebrew's gcc
+  # by absolute path, which bypasses the shim.
+  env :std
+
   # boost: headers for the tools, plus boost_program_options for PolyFold.
   # suite-sparse: UMFPACK, linked by the tools and PolyFold. Nothing links METIS,
   # and Clp is compiled only under -DKNOODLE_USE_CLP, which Knoodle's makefiles
@@ -42,8 +55,6 @@ class Knoodle < Formula
     # or .gitmodules. So there is nothing to clone, init, or URL-rewrite here --
     # build directly from the extracted sources.
 
-    env :std
-
     ENV["KNOODLE_VERSION"] = version.to_s
     ENV["HOMEBREW_PREFIX"] = HOMEBREW_PREFIX
 
@@ -52,7 +63,8 @@ class Knoodle < Formula
     # machine-specific llvm@18 path), so the compiler must be
     # overridden on the make command line, not via ENV: command-line make vars
     # beat a Makefile's own `=` assignment, but ENV vars don't. On Linux, point
-    # it at Homebrew's gcc (g++-NN); on macOS, force the configured clang.
+    # it at Homebrew's gcc (g++-NN); on macOS, force the configured clang (under
+    # `env :std`, ENV.cxx is the absolute path to Apple's clang++).
     make_args = []
     if OS.mac?
       ENV["CXX"] = ENV.cxx
@@ -103,7 +115,32 @@ class Knoodle < Formula
         system "make", "install", "PREFIX=#{prefix}", *make_args
       end
     rescue
-      opoo oom_guidance if OS.linux?
+      # A killed compiler on Linux is almost always an out-of-memory kill. The
+      # guidance is tailored for WSL2, where the fix is a host-side limit.
+      if OS.linux?
+        oom_guidance = <<~EOS
+          The build may have run out of memory: each tool is one large, heavily
+          templated g++ compile that can need several GB of RAM. A failure reading
+          "internal compiler error: Killed (program cc1plus)" is an out-of-memory kill.
+        EOS
+        oom_guidance += if wsl?
+          <<~EOS
+
+            You appear to be on WSL2, which defaults to ~50% of host RAM. Raise the
+            limit by creating C:\\Users\\<you>\\.wslconfig with:
+
+              [wsl2]
+              memory=8GB
+              swap=8GB
+
+            then run "wsl --shutdown" in Windows PowerShell and reopen your distro
+            before retrying `brew install knoodle`.
+          EOS
+        else
+          "\nFree up memory (close other apps) or add swap space, then retry.\n"
+        end
+        opoo oom_guidance
+      end
       raise
     end
 
@@ -148,9 +185,26 @@ class Knoodle < Formula
     end
     linux_note =
       if wsl?
-        "\n#{wsl_caveat}\n"
+        # WSL2-specific guidance: the environment quirks that differ from a plain
+        # Ubuntu box (WSL version, distro, prefix/filesystem, SSH keys) and the
+        # ~50%-RAM OOM trap.
+        <<~EOS
+
+          Running under WSL:
+            * Use WSL 2, not WSL 1 -- WSL 1 has known issues with Homebrew binaries.
+            * Ubuntu 24.04 is recommended (Tier 1 Homebrew support); 22.04 also works.
+            * Keep Homebrew at its default prefix (/home/linuxbrew/.linuxbrew) and build
+              from your Linux home, not a Windows path under /mnt/c.
+            * No GitHub SSH key or Git-LFS needed -- the source is a self-contained tarball.
+            * Building is memory-heavy. WSL2 defaults to ~50% of host RAM; if a build is
+              OOM-killed ("Killed (program cc1plus)"), set a higher limit in
+              C:\\Users\\<you>\\.wslconfig under [wsl2] (e.g. "memory=8GB"), run
+              "wsl --shutdown" in Windows, then reinstall.
+        EOS
       elsif OS.linux?
-        "\n#{memory_caveat}\n"
+        # A heads-up for rebuilds (e.g. `brew install --HEAD`), where a low-RAM
+        # machine may OOM-kill the compiler.
+        "\nBuilding from source is memory-heavy; a low-RAM machine may need extra swap.\n"
       else
         ""
       end
@@ -193,58 +247,9 @@ class Knoodle < Formula
     return unless File.readable?("/proc/meminfo")
 
     kb = File.read("/proc/meminfo")[/^MemAvailable:\s+(\d+)/, 1].to_i
-    kb.positive? ? kb / 1024.0 / 1024.0 : nil
-  end
+    return unless kb.positive?
 
-  # Shown after a successful non-WSL Linux install as a heads-up for rebuilds
-  # (e.g. `brew install --HEAD`), where a low-RAM machine may OOM-kill the compiler.
-  def memory_caveat
-    "Building from source is memory-heavy; a low-RAM machine may need extra swap."
-  end
-
-  # WSL2-specific guidance, shown after a successful install when running under
-  # WSL. Covers the environment quirks that differ from a plain Ubuntu box:
-  # WSL version, distro, prefix/filesystem, SSH keys, and the ~50%-RAM OOM trap.
-  def wsl_caveat
-    <<~EOS.chomp
-      Running under WSL:
-        * Use WSL 2, not WSL 1 -- WSL 1 has known issues with Homebrew binaries.
-        * Ubuntu 24.04 is recommended (Tier 1 Homebrew support); 22.04 also works.
-        * Keep Homebrew at its default prefix (/home/linuxbrew/.linuxbrew) and build
-          from your Linux home, not a Windows path under /mnt/c.
-        * No GitHub SSH key or Git-LFS needed -- the source is a self-contained tarball.
-        * Building is memory-heavy. WSL2 defaults to ~50% of host RAM; if a build is
-          OOM-killed ("Killed (program cc1plus)"), set a higher limit in
-          C:\\Users\\<you>\\.wslconfig under [wsl2] (e.g. "memory=8GB"), run
-          "wsl --shutdown" in Windows, then reinstall.
-    EOS
-  end
-
-  # Printed when a Linux build fails, since a killed compiler is almost always
-  # an out-of-memory kill. Tailored for WSL2, where the fix is a host-side limit.
-  def oom_guidance
-    generic = <<~EOS
-      The build may have run out of memory: each tool is one large, heavily
-      templated g++ compile that can need several GB of RAM. A failure reading
-      "internal compiler error: Killed (program cc1plus)" is an out-of-memory kill.
-    EOS
-
-    if wsl?
-      generic + <<~EOS
-
-        You appear to be on WSL2, which defaults to ~50% of host RAM. Raise the
-        limit by creating C:\\Users\\<you>\\.wslconfig with:
-
-          [wsl2]
-          memory=8GB
-          swap=8GB
-
-        then run "wsl --shutdown" in Windows PowerShell and reopen your distro
-        before retrying `brew install knoodle`.
-      EOS
-    else
-      "#{generic}\nFree up memory (close other apps) or add swap space, then retry.\n"
-    end
+    kb / 1024.0 / 1024.0
   end
 
   test do
